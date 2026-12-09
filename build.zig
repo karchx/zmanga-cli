@@ -4,13 +4,17 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const cli_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli/cli.zig"),
+    });
+
     const exe = b.addExecutable(.{
         .name = "zmanga_cli",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{},
+            .imports = &.{.{ .name = "cli", .module = cli_mod }},
         }),
     });
 

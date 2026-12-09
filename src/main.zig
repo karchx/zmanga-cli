@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const cli = @import("cli");
 
 const MangasResponse = struct { data: []Manga };
 const MangaResponse = struct { data: Manga };
@@ -62,45 +63,63 @@ const AtHomeResponse = struct {
     },
 };
 
+fn print_error_and_exit(io: std.Io, err: anyerror) noreturn {
+    const stderr = std.Io.File.stderr();
+    switch (err) {
+        cli.CliError.ShowHelp => {
+            std.process.exit(0);
+        },
+        else => {
+            var buf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "Error: {s}\n", .{@errorName(err)}) catch "Error: unknown\n";
+            stderr.writeStreamingAll(io, msg) catch {};
+        },
+    }
+
+    std.process.exit(1);
+}
+
 pub fn main(init: std.process.Init) !void {
-    const gpa = init.gpa;
+    var gpa = std.heap.ArenaAllocator.init(init.gpa);
+    defer gpa.deinit();
+    const global_allocator = gpa.allocator();
+
+    const all_args = try init.minimal.args.toSlice(global_allocator);
+
+    const argv = if (all_args.len > 0) all_args[1..] else all_args[0..0];
+    const options = cli.parse_args(global_allocator, argv) catch |err| print_error_and_exit(init.io, err);
+    defer cli.free_options(global_allocator, options);
+
     var client: std.http.Client = .{
-        .allocator = gpa,
+        .allocator = global_allocator,
         .io = init.io,
     };
 
     defer client.deinit();
 
-    var body: std.Io.Writer.Allocating = .init(gpa);
+    var body: std.Io.Writer.Allocating = .init(global_allocator);
     defer body.deinit();
 
-    getCharacters(&client, &body, gpa, "67e7453b-9ee5-4ae5-9316-215b03e4a71d", "es-la") catch |err| {
-        std.debug.print("Error {}\n", .{err});
-    };
-    // getCharacters(&client, &body, gpa, "a3d8d4b6-5365-4994-b0b2-e76ffaded8cf", "es-la") catch |err| {
-    //     std.debug.print("Error {}\n", .{err});
-    // };
-
-    var input_buf: [128]u8 = undefined;
-    const chapter_id = try getChapterIdPromp(init.io, &input_buf);
-
-    try downloadAndOpenCharacter(
-        &client,
-        &body,
-        gpa,
-        init.io,
-        chapter_id,
-    );
-
-    // getManga(&client, &body, gpa) catch {
-    //     std.debug.print("Error get mangs", .{});
-    // };
+    if (options.search) {
+        search_manga(&client, &body, options.query, global_allocator) catch |err| print_error_and_exit(init.io, err);
+    } else if (options.fetch) {
+        get_characters(&client, &body, global_allocator, options.query, "es-la") catch |err| print_error_and_exit(init.io, err);
+        // get_manga(&client, &body, options.query, global_allocator) catch |err| print_error_and_exit(init.io, err);
+    } else if (options.open) {
+        download_and_open_character(
+            &client,
+            &body,
+            global_allocator,
+            init.io,
+            options.query,
+        ) catch |err| print_error_and_exit(init.io, err);
+    }
 }
 
-fn getCharacters(client: *std.http.Client, body: *Io.Writer.Allocating, gpa: std.mem.Allocator, manga_id: []const u8, lang: []const u8) !void {
+fn get_characters(client: *std.http.Client, body: *Io.Writer.Allocating, gpa: std.mem.Allocator, manga_id: []const u8, lang: []const u8) !void {
     body.clearRetainingCapacity();
 
-    const url = try std.fmt.allocPrint(gpa, "https://api.mangadex.org/manga/{s}/feed?translatedLanguage[]={s}&order[chapter]=asc&limit=100", .{ manga_id, lang });
+    const url = try std.fmt.allocPrint(gpa, "https://api.mangadex.org/manga/{s}/feed?translatedLanguage[]={s}&order[chapter]=asc&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic&includeUnavailable=1&limit=100", .{ manga_id, lang });
 
     defer gpa.free(url);
 
@@ -141,7 +160,7 @@ fn getCharacters(client: *std.http.Client, body: *Io.Writer.Allocating, gpa: std
     }
 }
 
-fn downloadAndOpenCharacter(
+fn download_and_open_character(
     client: *std.http.Client,
     body: *Io.Writer.Allocating,
     gpa: std.mem.Allocator,
@@ -255,9 +274,12 @@ fn downloadAndOpenCharacter(
     });
 }
 
-fn getManga(client: *std.http.Client, body: *Io.Writer.Allocating, gpa: std.mem.Allocator) !void {
+fn get_manga(client: *std.http.Client, body: *Io.Writer.Allocating, manga_id: []const u8, gpa: std.mem.Allocator) !void {
     body.clearRetainingCapacity();
-    const url = "https://api.mangadex.org/manga/a3d8d4b6-5365-4994-b0b2-e76ffaded8cf?includes[]=cover_art";
+
+    const url = std.fmt.allocPrint(gpa, "https://api.mangadex.org/manga/{s}?includes[]=cover_art", .{manga_id});
+    defer gpa.free(url);
+
     _ = try client.fetch(.{
         .location = .{ .url = url },
         .method = .GET,
@@ -297,14 +319,15 @@ fn getManga(client: *std.http.Client, body: *Io.Writer.Allocating, gpa: std.mem.
     }
 
     // {base_url_covers}/id
-    const url_covers = "https://mangadex.org/covers/a3d8d4b6-5365-4994-b0b2-e76ffaded8cf/";
+    const url_covers = "https://mangadex.org/covers/787bf212-8f36-4554-9591-fd0e3c03c3b7/";
 
     std.debug.print("Title: {s} alt title: {s}\n", .{ title, altTitle });
     std.debug.print("Covert Art: {s}{s}", .{ url_covers, covert_art });
 }
 
-fn get_mangas(client: *std.http.Client, body: *Io.Writer.Allocating, gpa: std.mem.Allocator) !void {
-    const url = "https://api.mangadex.org/manga?title=atelier&availableTranslatedLanguage[]=es&availableTranslatedLanguage[]=es-la&limit=5";
+fn search_manga(client: *std.http.Client, body: *Io.Writer.Allocating, query: []const u8, gpa: std.mem.Allocator) !void {
+    const url = try std.fmt.allocPrint(gpa, "https://api.mangadex.org/manga?title={s}&limit=5&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic&includes[]=cover_art&order[followedCount]=desc&order[relevance]=desc", .{query});
+
     _ = try client.fetch(.{
         .location = .{ .url = url },
         .method = .GET,
@@ -335,12 +358,4 @@ fn get_mangas(client: *std.http.Client, body: *Io.Writer.Allocating, gpa: std.me
 
         std.debug.print("ID: {s} | Title: {s} - Sub title: {s}\n", .{ manga.id, title, altTitle });
     }
-}
-
-fn getChapterIdPromp(io: Io, buf: []u8) ![]const u8 {
-    std.debug.print("\nEnter chapter ID for read: ", .{});
-
-    var stdin_reader = Io.File.stdin().reader(io, buf);
-    const line = try stdin_reader.interface.takeDelimiterInclusive('\n');
-    return std.mem.trim(u8, line, "\r\n\t");
 }
