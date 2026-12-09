@@ -136,7 +136,8 @@ fn getCharacters(client: *std.http.Client, body: *Io.Writer.Allocating, gpa: std
 
         const num = cap.attributes.chapter orelse "Oneshot";
         const title = cap.attributes.title orelse "No title";
-        std.debug.print("Cap.{s}: {s} [{d} pag.] (ID:{s})\n", .{ num, title, cap.attributes.pages, cap.id });
+        const volume = cap.attributes.volume orelse "Oneshot";
+        std.debug.print("Volume: {s} Cap.{s}: {s} [{d} pag.] (ID:{s})\n", .{ volume, num, title, cap.attributes.pages, cap.id });
     }
 }
 
