@@ -177,61 +177,73 @@ fn downloadAndOpenCharacter(
     const tmp_dir = try std.fmt.allocPrint(gpa, "/tmp/zig-manga/{s}", .{chapter_id});
     defer gpa.free(tmp_dir);
 
-    Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
-    try Io.Dir.cwd().createDirPath(io, tmp_dir);
-
-    for (info.chapter.data, 1..) |filename, idx| {
-        body.clearRetainingCapacity();
-
-        const img_url = try std.fmt.allocPrint(gpa, "{s}/data/{s}/{s}", .{ info.baseUrl, info.chapter.hash, filename });
-        defer gpa.free(img_url);
-
-        std.debug.print("Download pages {d}/{d}...\n", .{ idx, info.chapter.data.len });
-
-        const img_res = try client.fetch(.{
-            .location = .{ .url = img_url },
-            .method = .GET,
-            .headers = .{
-                .user_agent = .{ .override = "MiLectorMangaZig/0.1" },
-            },
-            .response_writer = &body.writer,
-        });
-
-        if (img_res.status != .ok) return error.PageDownloadFailed;
-
-        const ext = Io.Dir.path.extension(filename);
-        const out_path = try std.fmt.allocPrint(gpa, "{s}/{d:0>3}{s}", .{ tmp_dir, idx, ext });
-
-        defer gpa.free(out_path);
-        const file = try Io.Dir.cwd().createFile(io, out_path, .{});
-        defer file.close(io);
-
-        var buf: [4096]u8 = undefined;
-        var file_writer = file.writer(io, &buf);
-        const w = &file_writer.interface;
-
-        try w.writeAll(body.written());
-        try w.flush();
-        try io.sleep(.fromMilliseconds(250), .awake);
-    }
+    const already_exists_tmp_dir = if (Io.Dir.cwd().access(io, tmp_dir, .{})) |_| true else |_| false;
 
     const cbz_path = try std.fmt.allocPrint(gpa, "/tmp/zig-manga/{s}.cbz", .{chapter_id});
     defer gpa.free(cbz_path);
 
-    const pattern = try std.fmt.allocPrint(gpa, "{s}/*", .{tmp_dir});
-    defer gpa.free(pattern);
+    const already_exists_cbz = if (Io.Dir.cwd().access(io, cbz_path, .{})) |_| true else |_| false;
 
-    const zip_cmd = try std.fmt.allocPrint(gpa, "zip -q -j {s} {s}", .{ cbz_path, pattern });
-    defer gpa.free(zip_cmd);
+    if (already_exists_tmp_dir) {
+        std.log.info("Already exists chapter", .{});
+    } else {
+        Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+        try Io.Dir.cwd().createDirPath(io, tmp_dir);
 
-    var zip_proc = try std.process.spawn(io, .{
-        .argv = &.{
-            "sh",
-            "-c",
-            zip_cmd,
-        },
-    });
-    _ = try zip_proc.wait(io);
+        for (info.chapter.data, 1..) |filename, idx| {
+            body.clearRetainingCapacity();
+
+            const img_url = try std.fmt.allocPrint(gpa, "{s}/data/{s}/{s}", .{ info.baseUrl, info.chapter.hash, filename });
+            defer gpa.free(img_url);
+
+            std.debug.print("Download pages {d}/{d}...\n", .{ idx, info.chapter.data.len });
+
+            const img_res = try client.fetch(.{
+                .location = .{ .url = img_url },
+                .method = .GET,
+                .headers = .{
+                    .user_agent = .{ .override = "MiLectorMangaZig/0.1" },
+                },
+                .response_writer = &body.writer,
+            });
+
+            if (img_res.status != .ok) return error.PageDownloadFailed;
+
+            const ext = Io.Dir.path.extension(filename);
+            const out_path = try std.fmt.allocPrint(gpa, "{s}/{d:0>3}{s}", .{ tmp_dir, idx, ext });
+
+            defer gpa.free(out_path);
+            const file = try Io.Dir.cwd().createFile(io, out_path, .{});
+            defer file.close(io);
+
+            var buf: [4096]u8 = undefined;
+            var file_writer = file.writer(io, &buf);
+            const w = &file_writer.interface;
+
+            try w.writeAll(body.written());
+            try w.flush();
+            try io.sleep(.fromMilliseconds(250), .awake);
+        }
+    }
+
+    if (already_exists_cbz) {
+        std.log.info("Already exists zip chapter", .{});
+    } else {
+        const pattern = try std.fmt.allocPrint(gpa, "{s}/*", .{tmp_dir});
+        defer gpa.free(pattern);
+
+        const zip_cmd = try std.fmt.allocPrint(gpa, "zip -q -j {s} {s}", .{ cbz_path, pattern });
+        defer gpa.free(zip_cmd);
+
+        var zip_proc = try std.process.spawn(io, .{
+            .argv = &.{
+                "sh",
+                "-c",
+                zip_cmd,
+            },
+        });
+        _ = try zip_proc.wait(io);
+    }
 
     std.debug.print("open Zathura...\n", .{});
     // zathura process
