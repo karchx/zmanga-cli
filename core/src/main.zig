@@ -29,7 +29,7 @@ const Relationships = struct { id: []const u8, type: []const u8, attributes: ?At
 
 const AttributesRelation = struct { description: []const u8, volume: ?[]const u8 = null, fileName: ?[]const u8 = null };
 
-// CHARACTERS
+// CHAPTERS
 const FeedResponse = struct {
     result: []const u8,
     data: []Chapter,
@@ -103,7 +103,7 @@ pub fn main(init: std.process.Init) !void {
     if (options.search) {
         search_manga(init.io, &client, &body, options.query, global_allocator) catch |err| print_error_and_exit(init.io, err);
     } else if (options.fetch) {
-        get_characters(&client, &body, global_allocator, options.query, "es-la") catch |err| print_error_and_exit(init.io, err);
+        get_characters(init.io, &client, &body, global_allocator, options.query, "es-la") catch |err| print_error_and_exit(init.io, err);
         // get_manga(&client, &body, options.query, global_allocator) catch |err| print_error_and_exit(init.io, err);
     } else if (options.open) {
         download_and_open_character(
@@ -116,7 +116,14 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn get_characters(client: *std.http.Client, body: *Io.Writer.Allocating, gpa: std.mem.Allocator, manga_id: []const u8, lang: []const u8) !void {
+fn get_characters(
+    io: Io,
+    client: *std.http.Client,
+    body: *Io.Writer.Allocating,
+    gpa: std.mem.Allocator,
+    manga_id: []const u8,
+    lang: []const u8,
+) !void {
     body.clearRetainingCapacity();
 
     const url = try std.fmt.allocPrint(gpa, "https://api.mangadex.org/manga/{s}/feed?translatedLanguage[]={s}&order[chapter]=asc&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic&includeUnavailable=1&limit=100", .{ manga_id, lang });
@@ -145,19 +152,10 @@ fn get_characters(client: *std.http.Client, body: *Io.Writer.Allocating, gpa: st
     );
     defer parsed.deinit();
 
-    std.debug.print("\n--- Found Chapters ({d} de {d}) ---\n", .{
-        parsed.value.data.len,
-        parsed.value.total,
-    });
+    const compact = try std.json.Stringify.valueAlloc(gpa, parsed.value, .{ .whitespace = .minified, .emit_null_optional_fields = false });
+    defer gpa.free(compact);
 
-    for (parsed.value.data) |cap| {
-        if (cap.attributes.externalUrl != null) continue;
-
-        const num = cap.attributes.chapter orelse "Oneshot";
-        const title = cap.attributes.title orelse "No title";
-        const volume = cap.attributes.volume orelse "Oneshot";
-        std.debug.print("Volume: {s} Cap.{s}: {s} [{d} pag.] (ID:{s})\n", .{ volume, num, title, cap.attributes.pages, cap.id });
-    }
+    try stdout_response(io, compact);
 }
 
 fn download_and_open_character(
