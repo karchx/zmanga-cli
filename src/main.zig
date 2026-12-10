@@ -101,7 +101,7 @@ pub fn main(init: std.process.Init) !void {
     defer body.deinit();
 
     if (options.search) {
-        search_manga(&client, &body, options.query, global_allocator) catch |err| print_error_and_exit(init.io, err);
+        search_manga(init.io, &client, &body, options.query, global_allocator) catch |err| print_error_and_exit(init.io, err);
     } else if (options.fetch) {
         get_characters(&client, &body, global_allocator, options.query, "es-la") catch |err| print_error_and_exit(init.io, err);
         // get_manga(&client, &body, options.query, global_allocator) catch |err| print_error_and_exit(init.io, err);
@@ -277,7 +277,7 @@ fn download_and_open_character(
 fn get_manga(client: *std.http.Client, body: *Io.Writer.Allocating, manga_id: []const u8, gpa: std.mem.Allocator) !void {
     body.clearRetainingCapacity();
 
-    const url = std.fmt.allocPrint(gpa, "https://api.mangadex.org/manga/{s}?includes[]=cover_art", .{manga_id});
+    const url = try std.fmt.allocPrint(gpa, "https://api.mangadex.org/manga/{s}?includes[]=cover_art", .{manga_id});
     defer gpa.free(url);
 
     _ = try client.fetch(.{
@@ -325,8 +325,15 @@ fn get_manga(client: *std.http.Client, body: *Io.Writer.Allocating, manga_id: []
     std.debug.print("Covert Art: {s}{s}", .{ url_covers, covert_art });
 }
 
-fn search_manga(client: *std.http.Client, body: *Io.Writer.Allocating, query: []const u8, gpa: std.mem.Allocator) !void {
+fn search_manga(
+    io: Io,
+    client: *std.http.Client,
+    body: *Io.Writer.Allocating,
+    query: []const u8,
+    gpa: std.mem.Allocator,
+) !void {
     const url = try std.fmt.allocPrint(gpa, "https://api.mangadex.org/manga?title={s}&limit=5&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic&includes[]=cover_art&order[followedCount]=desc&order[relevance]=desc", .{query});
+    defer gpa.free(url);
 
     _ = try client.fetch(.{
         .location = .{ .url = url },
@@ -345,17 +352,18 @@ fn search_manga(client: *std.http.Client, body: *Io.Writer.Allocating, query: []
     );
     defer parsed.deinit();
 
-    for (parsed.value.data) |manga| {
-        const title = manga.attributes.title.es orelse
-            manga.attributes.title.@"ja-ro" orelse
-            manga.attributes.title.en orelse
-            "No title";
+    const compact = try std.json.Stringify.valueAlloc(gpa, parsed.value, .{ .whitespace = .minified, .emit_null_optional_fields = false });
+    defer gpa.free(compact);
 
-        var altTitle: []const u8 = "Nothing";
-        for (manga.attributes.altTitles) |alt| {
-            altTitle = alt.es orelse alt.en orelse alt.ja orelse "Nothing";
-        }
+    try stdout_response(io, compact);
+}
 
-        std.debug.print("ID: {s} | Title: {s} - Sub title: {s}\n", .{ manga.id, title, altTitle });
-    }
+fn stdout_response(io: Io, compact: []u8) !void {
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
+    const out = &stdout_writer.interface;
+
+    try out.writeAll(compact);
+    try out.writeByte('\n');
+    try out.flush();
 }
