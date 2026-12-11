@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -8,11 +9,14 @@ import (
 	"os/exec"
 	"strings"
 
+	"charm.land/bubbles/v2/list"
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 )
+
+var docStyle = lipgloss.NewStyle().Margin(1, 2)
 
 type MangasResponse struct {
 	Data []Manga `json:"data"`
@@ -46,6 +50,7 @@ type FeedResponse struct {
 
 type Chapter struct {
 	ID         string            `json:"id"`
+	MangaTitle string            `json:"mangaTitle"`
 	Attributes ChapterAttributes `json:"attributes"`
 }
 
@@ -79,21 +84,28 @@ func (m Manga) DisplayTitle() string {
 	return m.ID
 }
 
-func (c Chapter) DisplayDescription() string {
-	var description strings.Builder
-
-	if c.Attributes.Volume != nil {
-		description.WriteString("Volumne: " + *c.Attributes.Volume + "\n")
-	}
-
+func (c Chapter) Title() string {
 	if c.Attributes.Title != nil {
-		description.WriteString(*c.Attributes.Title)
+		return *c.Attributes.Title
+	} else {
+		return c.MangaTitle
 	}
-	if c.Attributes.Chapter != nil {
-		description.WriteString("Chapter: " + *c.Attributes.Chapter)
-	}
-	return description.String()
 }
+
+func (c Chapter) Description() string {
+	var b strings.Builder
+	if c.Attributes.Volume != nil {
+		b.WriteString("Volume: " + *c.Attributes.Volume)
+	}
+
+	if c.Attributes.Chapter != nil {
+		b.WriteString(" # Chapter: " + *c.Attributes.Chapter)
+	}
+
+	return b.String()
+}
+
+func (c Chapter) FilterValue() string { return *c.Attributes.Title }
 
 type searchResultMsg struct {
 	mangas []Manga
@@ -105,16 +117,29 @@ type fetchChaptersMsg struct {
 	err      error
 }
 
+type openMangaZathura struct{ err error }
+
 type model struct {
-	zigBin   string
-	input    textinput.Model
-	spinner  spinner.Model
-	results  []Manga
-	chapters []Chapter
-	cursor   int
-	loading  bool
-	err      error
-	selected string
+	zigBin string
+	// components
+	input   textinput.Model
+	spinner spinner.Model
+	list    list.Model
+
+	// data
+	results     []Manga
+	chapters    []Chapter
+	mangaTitle  string
+	cursor      int
+	loading     bool
+	progressMsg string
+	err         error
+	selected    string
+}
+
+type progressLineMsg struct {
+	line string
+	ch   chan string
 }
 
 func initModel(zigBinPath string) model {
@@ -123,6 +148,9 @@ func initModel(zigBinPath string) model {
 	ti.Focus()
 	ti.CharLimit = 100
 	ti.SetWidth(50)
+	l := list.New([]list.Item{}, list.NewDefaultDelegate(), 0, 0)
+	l.Title = "Chapters"
+	l.SetShowHelp(true)
 
 	// Spinner
 	s := spinner.New()
@@ -133,6 +161,7 @@ func initModel(zigBinPath string) model {
 		zigBin:  zigBinPath,
 		spinner: s,
 		input:   ti,
+		list:    l,
 	}
 }
 
@@ -180,6 +209,53 @@ func fetchChaptersZigCmd(binPath, query string) tea.Cmd {
 	}
 }
 
+func startOpenZigCmd(binPath, chId string) tea.Cmd {
+	return func() tea.Msg {
+		cmd := exec.Command(binPath, "open", "-ch-id", chId)
+
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			return openMangaZathura{err: err}
+		}
+
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+
+		if err := cmd.Start(); err != nil {
+			return openMangaZathura{err: err}
+		}
+
+		ch := make(chan string)
+
+		go func() {
+			defer close(ch)
+			scanner := bufio.NewScanner(stdout)
+
+			for scanner.Scan() {
+				ch <- scanner.Text()
+			}
+			if err := cmd.Wait(); err != nil {
+				ch <- fmt.Sprintf("ERROR: %v (%s)", err, strings.TrimSpace(stderr.String()))
+			}
+		}()
+
+		return waitForProgress(ch)()
+	}
+}
+
+func waitForProgress(ch chan string) tea.Cmd {
+	return func() tea.Msg {
+		line, ok := <-ch
+		if !ok {
+			return openMangaZathura{err: nil}
+		}
+		if strings.HasPrefix(line, "ERROR:") {
+			return openMangaZathura{err: fmt.Errorf("%s", line)}
+		}
+		return progressLineMsg{line: line, ch: ch}
+	}
+}
+
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 
@@ -191,10 +267,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case tea.WindowSizeMsg:
+		h, v := docStyle.GetFrameSize()
+		m.list.SetSize(msg.Width-h, msg.Height-v)
+
 	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "ctrl+c", "esc", "q":
-			return m, tea.Quit
+			if m.list.FilterState() != list.Filtering {
+				return m, tea.Quit
+			}
 
 		case "enter":
 			if m.input.Focused() && strings.TrimSpace(m.input.Value()) != "" {
@@ -213,11 +295,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// in list result and selected manga
 			if !m.input.Focused() && len(m.results) > 0 {
 				idManga := m.results[m.cursor].ID
+				titleManga := m.results[m.cursor].DisplayTitle()
 				m.selected = fmt.Sprintf("Selected: %s (%s)", m.results[m.cursor].DisplayTitle(), idManga)
 				m.loading = true
 				m.err = nil
 				m.results = nil
 				m.chapters = nil
+				m.mangaTitle = titleManga
 				m.cursor = 0
 				m.input.Blur()
 				return m, tea.Batch(
@@ -226,24 +310,31 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				)
 			}
 
+			if !m.input.Focused() && len(m.chapters) > 0 {
+				i, ok := m.list.SelectedItem().(Chapter)
+				if ok {
+					m.loading = true
+					m.progressMsg = "Init..."
+					return m, tea.Batch(
+						m.spinner.Tick,
+						startOpenZigCmd(m.zigBin, i.ID),
+					)
+				}
+				return m, nil
+			}
+
 		case "up":
-			if !m.input.Focused() && m.cursor > 0 {
+			if !m.input.Focused() && len(m.results) > 0 && m.cursor > 0 {
 				m.cursor--
 			}
 
 		case "down":
-			if m.results != nil {
-				if !m.input.Focused() && m.cursor < len(m.results)-1 {
-					m.cursor++
-				}
-			} else if m.chapters != nil {
-				if !m.input.Focused() && m.cursor < len(m.chapters)-1 {
-					m.cursor++
-				}
+			if !m.input.Focused() && len(m.results) > 0 && m.cursor < len(m.results)-1 {
+				m.cursor++
 			}
 		}
 
-		if !m.input.Focused() && msg.String() == "/" {
+		if !m.input.Focused() && len(m.chapters) == 0 && msg.String() == "/" {
 			m.input.SetValue("")
 			m.input.Focus()
 			return m, textinput.Blink
@@ -262,21 +353,45 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case fetchChaptersMsg:
 		m.loading = false
-		m.chapters = msg.chapters.Data
-
 		if msg.err != nil {
 			m.err = msg.err
 			m.input.Focus()
 			return m, nil
 		}
 
+		m.chapters = msg.chapters.Data
+		items := make([]list.Item, len(m.chapters))
+		for i, ch := range m.chapters {
+			ch.MangaTitle = m.mangaTitle
+			items[i] = ch
+		}
+
+		cmd = m.list.SetItems(items)
+		return m, cmd
+
+	case progressLineMsg:
+		m.progressMsg = msg.line
+		return m, waitForProgress(msg.ch)
+
+	case openMangaZathura:
+		m.loading = false
+		m.progressMsg = ""
+		if msg.err != nil {
+			m.err = msg.err
+		}
 		return m, nil
 	}
 
 	if m.input.Focused() {
 		m.input, cmd = m.input.Update(msg)
+		return m, cmd
 	}
-	return m, cmd
+
+	if len(m.chapters) > 0 {
+		m.list, cmd = m.list.Update(msg)
+		return m, cmd
+	}
+	return m, nil
 }
 
 var (
@@ -287,7 +402,7 @@ var (
 
 func (m model) View() tea.View {
 	var b strings.Builder
-	v := tea.NewView(fmt.Sprintf("\n\n   HI. Open program...", m))
+	v := tea.NewView("")
 	v.AltScreen = true
 
 	if m.input.Focused() || len(m.results) == 0 {
@@ -297,14 +412,17 @@ func (m model) View() tea.View {
 	}
 
 	if m.loading {
-		b.WriteString(fmt.Sprintf("Loading results...%s \n", m.spinner.View()))
+		fmt.Fprintf(&b, "Loading results...%s \n", m.spinner.View())
+		if m.progressMsg != "" {
+			fmt.Fprintf(&b, "		%s\n", m.progressMsg)
+		}
 		v.SetContent(b.String())
 		return v
 	}
 
 	if m.err != nil {
-		b.WriteString(errStyle.Render(m.err.Error()) + "\n")
-		v.SetContent("")
+		b.WriteString(errStyle.Render(m.err.Error()))
+		b.WriteByte('\n')
 		v.SetContent(b.String())
 		v.AltScreen = true
 		return v
@@ -319,28 +437,19 @@ func (m model) View() tea.View {
 			cursor = "> "
 			title = selectedStyle.Render(title)
 		}
-		b.WriteString(fmt.Sprintf("%s%s %s\n", cursor, title, status))
+		fmt.Fprintf(&b, "%s%s %s\n", cursor, title, status)
 	}
 
 	if m.selected != "" {
-		b.WriteString("\n" + selectedStyle.Render(m.selected) + "\n")
+		b.WriteByte('\n')
+		b.WriteString(selectedStyle.Render(m.selected))
+		b.WriteByte('\n')
 	}
 
 	if len(m.chapters) > 0 {
 		b.Reset()
-
-		for i, chapter := range m.chapters {
-			cursor := " "
-			title := chapter.DisplayDescription()
-			pages := dimStyle.Render("[ Pages: ", string(chapter.Attributes.Pages), "]")
-
-			if m.cursor == i && !m.input.Focused() {
-				cursor = "> "
-				title = selectedStyle.Render(title)
-			}
-			b.WriteString(fmt.Sprintf("%s%s %s\n", cursor, title, pages))
-		}
-		v.SetContent(b.String())
+		v.SetContent(docStyle.Render(m.list.View()))
+		return v
 	}
 
 	b.WriteString(dimStyle.Render("\n[Enter] Search/Selected • [↑/↓] Browse • [/] New Search • [Esc] Exit\n"))

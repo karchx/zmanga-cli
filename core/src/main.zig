@@ -170,27 +170,6 @@ fn download_and_open_character(
     const server_url = try std.fmt.allocPrint(gpa, "https://api.mangadex.org/at-home/server/{s}", .{chapter_id});
     defer gpa.free(server_url);
 
-    const res = try client.fetch(.{
-        .location = .{ .url = server_url },
-        .method = .GET,
-        .headers = .{
-            .user_agent = .{ .override = "MiLectorMangaZig/0.1" },
-        },
-        .response_writer = &body.writer,
-    });
-
-    if (res.status != .ok) return error.ServerFechFailed;
-
-    const parsed = try std.json.parseFromSlice(
-        AtHomeResponse,
-        gpa,
-        body.written(),
-        .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
-    );
-    defer parsed.deinit();
-
-    const info = parsed.value;
-
     const tmp_dir = try std.fmt.allocPrint(gpa, "/tmp/zig-manga/{s}", .{chapter_id});
     defer gpa.free(tmp_dir);
 
@@ -202,8 +181,28 @@ fn download_and_open_character(
     const already_exists_cbz = if (Io.Dir.cwd().access(io, cbz_path, .{})) |_| true else |_| false;
 
     if (already_exists_tmp_dir) {
-        std.log.info("Already exists chapter", .{});
+        try send_progress(io, "Already exists chapter", .{});
     } else {
+        const res = try client.fetch(.{
+            .location = .{ .url = server_url },
+            .method = .GET,
+            .headers = .{
+                .user_agent = .{ .override = "MiLectorMangaZig/0.1" },
+            },
+            .response_writer = &body.writer,
+        });
+
+        if (res.status != .ok) return error.ServerFechFailed;
+
+        const parsed = try std.json.parseFromSlice(
+            AtHomeResponse,
+            gpa,
+            body.written(),
+            .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
+        );
+        defer parsed.deinit();
+
+        const info = parsed.value;
         Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
         try Io.Dir.cwd().createDirPath(io, tmp_dir);
 
@@ -213,7 +212,7 @@ fn download_and_open_character(
             const img_url = try std.fmt.allocPrint(gpa, "{s}/data/{s}/{s}", .{ info.baseUrl, info.chapter.hash, filename });
             defer gpa.free(img_url);
 
-            std.debug.print("Download pages {d}/{d}...\n", .{ idx, info.chapter.data.len });
+            try send_progress(io, "Download pages {d}/{d}...\n", .{ idx, info.chapter.data.len });
 
             const img_res = try client.fetch(.{
                 .location = .{ .url = img_url },
@@ -244,7 +243,7 @@ fn download_and_open_character(
     }
 
     if (already_exists_cbz) {
-        std.log.info("Already exists zip chapter", .{});
+        try send_progress(io, "Already exists zip chapter", .{});
     } else {
         const pattern = try std.fmt.allocPrint(gpa, "{s}/*", .{tmp_dir});
         defer gpa.free(pattern);
@@ -262,7 +261,7 @@ fn download_and_open_character(
         _ = try zip_proc.wait(io);
     }
 
-    std.debug.print("open Zathura...\n", .{});
+    try send_progress(io, "open Zathura...\n", .{});
     // zathura process
     _ = try std.process.spawn(io, .{
         .argv = &.{ "zathura", cbz_path, "--mode", "fullscreen" },
@@ -363,5 +362,14 @@ fn stdout_response(io: Io, compact: []u8) !void {
 
     try out.writeAll(compact);
     try out.writeByte('\n');
+    try out.flush();
+}
+
+fn send_progress(io: Io, comptime fmt: []const u8, args: anytype) !void {
+    var stdout_buf: [256]u8 = undefined;
+    var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
+    const out = &stdout_writer.interface;
+
+    try out.print(fmt ++ "\n", args);
     try out.flush();
 }
